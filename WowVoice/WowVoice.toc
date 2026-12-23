@@ -2,7 +2,7 @@
 ## Title: WowVoice
 ## Notes: Озвучка текстов квестов заранее сгенерированными голосами (BC 2.4.3)
 ## Author: wowvoice
-## Version: 1.0.2-queue
+## Version: 1.1.0
 ## SavedVariables: WowVoiceDB
 ## X-Sounds-Addon: WowVoiceSounds
 

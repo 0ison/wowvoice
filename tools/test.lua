@@ -2,6 +2,7 @@
 local now, title, npc = 0
 local function noop() end
 format, strlower = string.format, string.lower
+Minimap, UISpecialFrames, tinsert = {}, {}, table.insert
 strtrim = function(s) return s end
 strsplit = function(_,s) return s:match("^(%S+) *(.*)$") end
 StaticPopupDialogs, SlashCmdList, DEFAULT_CHAT_FRAME = {}, {}, {AddMessage=noop}
@@ -11,6 +12,8 @@ function CreateFrame(_, name)
         SetText=function(self,v) self.label=v end,
         Show=function(self) self.visible=true end,
         Hide=function(self) self.visible=false end,
+        CreateTexture=function() return CreateFrame() end,
+        CreateFontString=function() return CreateFrame() end,
     },{__index=function() return noop end})
     if name then _G[name]=f end
     return f
@@ -49,7 +52,7 @@ now=120
 title,npc="Посредник Огнекрылых","Телория Плащ Теней"
 event("QUEST_DETAIL")
 WowVoiceTicker:OnUpdate()
-assert(#q==3 and #audio==2 and audio[2]=="Silence.ogg" and WowVoiceStopButton.visible)
+assert(#q==3 and #audio==2 and audio[2]=="Silence.ogg" and WowVoicePanel.visible)
 assert(cv.Sound_EnableMusic=="0" and cv.Sound_MusicVolume=="0.3")
 WowVoiceStopButton:OnClick()
 assert(audio[3]=="10000a_3.ogg")
@@ -72,7 +75,7 @@ WowVoiceNext:OnClick()
 assert(audio[#audio]=="10002c.ogg")
 now=200
 WowVoiceTicker:OnUpdate()
-assert(#q==0 and not WowVoiceStopButton.visible)
+assert(#q==0 and not WowVoicePanel.visible)
 event("QUEST_DETAIL")
 WowVoiceClear:OnClick()
 assert(#q==0 and not WowVoice.paused)

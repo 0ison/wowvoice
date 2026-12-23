@@ -35,6 +35,16 @@ local defaults = {
                          -- начала. Тонкая настройка: /wv tail 0.1 (если рубит
                          -- конец) / 0 (если слышен повтор).
     debug    = false,
+
+    autoAccept   = true, -- что озвучивать само: выдачу,
+    autoProgress = true, -- реплику «ну что, принёс?»
+    autoComplete = true, -- и сдачу
+    interrupt    = false,-- true: новая реплика сразу сменяет текущую, без очереди
+    skipHeard    = true, -- дослушанное до конца не повторять само (до выхода из игры)
+    dropDeclined = true, -- нажал «Отказаться» — реплика убирается
+    lockPanel    = false,
+    minimap      = true,
+    minimapAngle = 200,
 }
 
 local WV = {}
@@ -165,7 +175,7 @@ do
         if not stopAt then return end
         if now >= stopAt then
             dbg("стоп: реплика доиграла")
-            WV:Next()
+            WV:Next(true)
         end
     end)
 
@@ -237,6 +247,11 @@ do
     end
 
     function Playback:canStop() return canStopSound end
+
+    -- Громкость меняется сразу и у звучащей реплики, а не со следующей.
+    function Playback:ApplyVolume()
+        if playing and self.usedMusic then forceAudio() end
+    end
 end
 
 --------------------------------------------------------------------- поиск квеста
@@ -255,7 +270,7 @@ end
 
 -- Возвращает quest_id или nil. Кандидаты берутся по названию, затем
 -- фильтруются по NPC и доразводятся по близости длины текста.
-function WV:Resolve(title, section, shownText)
+function WV:Resolve(title, section, shownText, ignoreNPC)
     local index = _G.WowVoiceIndex
     if not index then return nil, "нет индекса (Index.lua)" end
 
@@ -275,7 +290,9 @@ function WV:Resolve(title, section, shownText)
     end
     if not list then return nil, "квест не найден в индексе" end
 
-    local npcName, npcId = currentNPC()
+    local npcName, npcId
+    -- в журнале заданий текущая цель к тексту отношения не имеет
+    if not ignoreNPC then npcName, npcId = currentNPC() end
 
     -- Какой NPC произносит реплику: accept — ВЫДАЮЩИЙ (i/n), progress/complete —
     -- ПРИНИМАЮЩИЙ (ei/en, кому сдаёшь). Для цепочек с общим названием, где
@@ -357,27 +374,52 @@ local function shownQuestID()
     return nil
 end
 
-function WV:Speak(section, title, text)
-    if not (WowVoiceDB and WowVoiceDB.enabled) then return end
-
-    local questId = shownQuestID()
-    if not questId then
-        -- старый клиент без API questID: угадываем по названию + тексту + NPC
-        if not title or title == "" then return end
-        local err
-        questId, err = self:Resolve(title, section, text)
-        if not questId then
-            dbg("«%s»: %s", title, err or "не разрешён")
-            return
-        end
-    end
-
-    self:Enqueue(questId .. section, self:SoundPath(questId, section), title)
-end
-
 -- Keep the resolved NPC/quest choice even after the player changes targets.
 local queue, pending = {}, {}
 WV.queue = queue
+WV.heard = {}                         -- дослушано до конца в этом сеансе
+
+-- Реплика для показанного текста: { key, path, title } или nil, если её нет в паке.
+function WV:Find(section, title, text, questId, ignoreNPC)
+    if not questId then
+        -- старый клиент без API questID: угадываем по названию + тексту + NPC
+        if not title or title == "" then return nil end
+        local err
+        questId, err = self:Resolve(title, section, text, ignoreNPC)
+        if not questId then
+            dbg("«%s»: %s", title, err or "не разрешён")
+            return nil
+        end
+    end
+    local key = questId .. section
+    if not (WowVoiceDur and WowVoiceDur[key]) then
+        dbg("«%s»: реплики %s нет в паке", title or "?", key)
+        return nil
+    end
+    return { key = key, path = self:SoundPath(questId, section), title = title }
+end
+
+local AUTO = { a = "autoAccept", p = "autoProgress", c = "autoComplete" }
+
+function WV:Speak(section, title, text)
+    local item = self:Find(section, title, text, shownQuestID())
+    self.shown = item                 -- её играет динамик в окне задания
+    self.lastShown = item             -- не сбрасывается при закрытии окна
+    if self.OnQuestShown then self.OnQuestShown() end
+    if not item then return end
+
+    -- Разговор ушёл дальше: прежние реплики этого задания уже не к месту.
+    if section == "c" then self:DropOutdated(item.key) end
+
+    if not WowVoiceDB.enabled or not WowVoiceDB[AUTO[section]] then return end
+    if WowVoiceDB.skipHeard and self.heard[item.key] then return end
+    if WowVoiceDB.interrupt then
+        -- повторно открытое окно не должно начинать ту же реплику заново
+        if not (queue[1] and queue[1].key == item.key) then self:PlayNow(item) end
+    else
+        self:Enqueue(item.key, item.path, item.title)
+    end
+end
 
 local function refresh()
     if WV.OnPlaybackChanged then WV.OnPlaybackChanged(false) end
@@ -398,6 +440,7 @@ local function playHead()
             end
         end
     end
+    WV.last = item
     item.started = GetTime() - offset
     if not Playback:Play(path, item.duration - offset) then WV:Next() end
 end
@@ -409,6 +452,112 @@ function WV:Enqueue(key, path, title)
     pending[key] = true
     queue[#queue+1] = {key=key, path=path, duration=duration, title=title}
     if #queue == 1 then playHead() else refresh() end
+end
+
+-- Сыграть сейчас: текущая реплика уступает место, остальная очередь остаётся.
+function WV:PlayNow(item)
+    local duration = item and WowVoiceDur and WowVoiceDur[item.key]
+    if not duration then return false end
+    local current = table.remove(queue, 1)
+    if current then pending[current.key] = nil end
+    if pending[item.key] then
+        for i = #queue, 1, -1 do
+            if queue[i].key == item.key then table.remove(queue, i) end
+        end
+    end
+    pending[item.key] = true
+    table.insert(queue, 1, { key = item.key, path = item.path,
+                             duration = duration, title = item.title })
+    self.paused = false
+    playHead()
+    return true
+end
+
+function WV:Replay()
+    if not self.last then return msg("пока нечего повторять") end
+    self:PlayNow(self.last)
+end
+
+function WV:TogglePause()
+    if self.paused then self:Resume()
+    elseif queue[1] then self:Pause()
+    else self:Replay() end
+end
+
+-- Убрать реплику, где бы она ни была: в ожидании или уже звучит.
+function WV:Drop(key)
+    if not pending[key] then return end
+    if queue[1].key == key then return self:Next() end
+    for i = #queue, 2, -1 do
+        if queue[i].key == key then table.remove(queue, i) end
+    end
+    pending[key] = nil
+    refresh()
+end
+
+--[[ Пришла сдача. Ожидающая выдача и вопрос «принёс?» того же задания уже
+     неактуальны. Выдачу, которая звучит прямо сейчас, даём дослушать. ]]
+function WV:DropOutdated(completeKey)
+    local id = completeKey:sub(1, -2)
+    self:Drop(id .. "p")
+    if queue[1] and queue[1].key ~= id .. "a" then self:Drop(id .. "a") end
+end
+
+-- Сколько секунд прозвучало и сколько всего — для полоски на панели.
+function WV:Progress()
+    local item = queue[1]
+    if not item then return 0, 1 end
+    local t = self.paused and (item.elapsed or 0) or (GetTime() - (item.started or GetTime()))
+    return math.max(0, math.min(t, item.duration)), item.duration
+end
+
+-- Реплика задания, выбранного в журнале.
+function WV:PlayFromLog()
+    local index = GetQuestLogSelection()
+    local title, _, _, _, isHeader
+    if index and index > 0 then title, _, _, _, isHeader = GetQuestLogTitle(index) end
+    if not title or isHeader then return msg("выбери задание в журнале") end
+    local link = type(GetQuestLink) == "function" and GetQuestLink(index)
+    local id = link and tonumber(link:match("quest:(%d+)"))
+    local item = self:Find("a", title, (GetQuestLogQuestText()), id, true)
+    if not item then return msg("для «%s» озвучки нет", title) end
+    self:Toggle(item)
+end
+
+-- Динамик: первое нажатие играет, повторное останавливает эту же реплику.
+function WV:Toggle(item)
+    if not item then return msg("для этого текста озвучки нет") end
+    if queue[1] and queue[1].key == item.key and not self.paused then
+        self:Next()
+    else
+        self:PlayNow(item)
+    end
+end
+
+function WV:SetEnabled(on)
+    WowVoiceDB.enabled = on and true or false
+    if not on then self:Silence() end
+end
+
+function WV:SetVolume(v)
+    WowVoiceDB.volume = math.max(0, math.min(1, v))
+    Playback:ApplyVolume()
+end
+
+-- Проверка звука: заодно подсказываем, если он выключен в самой игре.
+function WV:TestSound()
+    local function cvar(name)
+        local ok, v = pcall(GetCVar, name)
+        return ok and v or nil
+    end
+    if cvar("Sound_EnableAllSound") == "0" then
+        msg("|cffff8800в игре выключен весь звук|r — включи его в настройках звука")
+    elseif tonumber(cvar("Sound_MasterVolume") or 1) == 0 then
+        msg("|cffff8800общая громкость игры на нуле|r")
+    elseif WowVoiceDB.volume == 0 then
+        msg("|cffff8800громкость озвучки на нуле|r")
+    end
+    self:PlayNow({ key = "179a", path = self:SoundPath(179, "a"), title = "Проверка звука" })
 end
 
 function WV:Pause()
@@ -426,9 +575,13 @@ function WV:Resume()
     playHead()
 end
 
-function WV:Next()
+-- finished — реплика дозвучала сама, а не пропущена игроком
+function WV:Next(finished)
     local item = table.remove(queue, 1)
-    if item then pending[item.key] = nil end
+    if item then
+        pending[item.key] = nil
+        if finished then self.heard[item.key] = true end
+    end
     if not queue[1] then self.paused = false end
     if queue[1] and not self.paused then
         playHead()
@@ -458,8 +611,8 @@ end
 local function warnIfNoSounds()
     local isLoaded = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
     if isLoaded and isLoaded(SOUND_ADDON) then return end
-    msg("|cffff2020ОЗВУЧКА НЕ УСТАНОВЛЕНА.|r Аддон с CurseForge — это только плеер.")
-    msg("Скачай пак озвучки и распакуй в Interface\\AddOns:")
+    msg("|cffff2020ОЗВУЧКА НЕ УСТАНОВЛЕНА.|r Нужна папка WowVoiceSounds.")
+    msg("Скачай архив для своей версии игры и распакуй в Interface\\AddOns:")
     msg("|cff33ff99github.com/HappyDridex/wowvoice/releases|r")
 end
 
@@ -469,6 +622,8 @@ f:RegisterEvent("PLAYER_LOGIN")
 f:RegisterEvent("QUEST_DETAIL")
 f:RegisterEvent("QUEST_PROGRESS")
 f:RegisterEvent("QUEST_COMPLETE")
+f:RegisterEvent("QUEST_GREETING")
+f:RegisterEvent("QUEST_FINISHED")
 f:RegisterEvent("PLAYER_LOGOUT")
 
 f:SetScript("OnEvent", function(self, event, arg1)
@@ -500,11 +655,10 @@ f:SetScript("OnEvent", function(self, event, arg1)
             WowVoiceDB.tail3Migrated = true
         end
         WV.license = _G.WowVoiceLicense   -- маркер от установщика (или nil в dev)
-        local n = 0
-        if _G.WowVoiceIndex then for _ in pairs(_G.WowVoiceIndex) do n = n + 1 end end
-        msg("загружен. Квестов в индексе: %d. Команды: /wv", n)
-        -- Бесплатная сборка (CurseForge): лицензии нет -> донат-строка Boosty.
-        if not (WV.license and WV.license.key) then
+        msg("готов. Настройки: /wv или кнопка у миникарты")
+        -- Донат-строка автора: один раз, дальше — кнопка в настройках.
+        if not (WV.license and WV.license.key) and not WowVoiceDB.boostyShown then
+            WowVoiceDB.boostyShown = true
             msg("|cffffd100Понравился WowVoice? Угости разработчика пивом на Boosty|r — набери /wv boosty")
         end
 
@@ -521,6 +675,10 @@ f:SetScript("OnEvent", function(self, event, arg1)
 
     elseif event == "QUEST_COMPLETE" then
         WV:Speak(SECTION.complete, GetTitleText(), GetRewardText())
+
+    elseif event == "QUEST_GREETING" or event == "QUEST_FINISHED" then
+        WV.shown = nil
+        if WV.OnQuestShown then WV.OnQuestShown() end
 
     elseif event == "PLAYER_LOGOUT" then
         WV:Silence()
@@ -570,9 +728,11 @@ SlashCmdList["WOWVOICE"] = function(input)
     local cmd, rest = strsplit(" ", strtrim(input or ""), 2)
     cmd = strlower(cmd or "")
 
-    if cmd == "on" or cmd == "off" then
-        WowVoiceDB.enabled = (cmd == "on")
-        if not WowVoiceDB.enabled then WV:Silence() end
+    if cmd == "" and WV.ToggleSettings then
+        WV:ToggleSettings()
+
+    elseif cmd == "on" or cmd == "off" then
+        WV:SetEnabled(cmd == "on")
         msg("озвучка %s", WowVoiceDB.enabled and "включена" or "выключена")
 
     elseif cmd == "pause" then
@@ -581,6 +741,8 @@ SlashCmdList["WOWVOICE"] = function(input)
         WV:Resume()
     elseif cmd == "next" then
         WV:Next()
+    elseif cmd == "replay" then
+        WV:Replay()
     elseif cmd == "stop" then
         WV:Silence()
         msg("остановлено")
@@ -616,20 +778,20 @@ SlashCmdList["WOWVOICE"] = function(input)
         rest = strlower(rest or "")
         if rest == "auto" or rest == "always" or rest == "off" then
             WV:ButtonMode(rest)
-            msg("кнопка остановки: %s", rest)
+            msg("панель: %s", rest)
         elseif rest == "reset" then
             WV:ResetButton()
-            msg("кнопка возвращена на середину экрана")
+            msg("панель возвращена на место")
         else
-            msg("кнопка: %s. Варианты: auto | always | off | reset",
+            msg("панель: %s. Варианты: auto | always | off | reset",
                 WowVoiceDB.button)
         end
 
     elseif cmd == "volume" or cmd == "vol" then
         local v = tonumber(rest)
         if v and v >= 0 and v <= 1 then
-            WowVoiceDB.volume = v
-            msg("громкость реплик: %.2f (применится к следующей)", v)
+            WV:SetVolume(v)
+            msg("громкость реплик: %.2f", v)
         else
             msg("громкость: %.2f. Задать: /wv volume 0..1 (напр. 1.0)",
                 WowVoiceDB.volume)
@@ -715,7 +877,8 @@ SlashCmdList["WOWVOICE"] = function(input)
         StaticPopup_Show("WOWVOICE_BOOSTY")
 
     else
-        msg("команды: on | off | pause | resume | next | stop | boosty | diag | debug | test <quest_id> | stoptest")
+        msg("/wv без слов — окно настроек")
+        msg("команды: on | off | pause | resume | next | replay | stop | boosty | diag | debug | test <quest_id> | stoptest")
         msg("         volume <0..1> | tail <сек> | button <auto|always|off>")
         msg("         channel <auto|sound|music> | ext <mp3|ogg>")
         msg("         stopmode <silence|cvar|stopmusic>")

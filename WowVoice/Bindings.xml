@@ -1,0 +1,14 @@
+<Bindings>
+    <Binding name="WOWVOICE_PAUSE" header="WOWVOICE">
+        WowVoice:TogglePause()
+    </Binding>
+    <Binding name="WOWVOICE_NEXT">
+        WowVoice:Next()
+    </Binding>
+    <Binding name="WOWVOICE_REPLAY">
+        WowVoice:Replay()
+    </Binding>
+    <Binding name="WOWVOICE_STOP">
+        WowVoice:Silence()
+    </Binding>
+</Bindings>
