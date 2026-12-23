@@ -1,0 +1,10 @@
+WowVoice/Resume/
+WowVoiceSounds/
+__pycache__/
+*.zip
+*.tar.zst
+/WowVoice/Durations.lua
+/WowVoice/Hash.lua
+/WowVoice/Index.lua
+/WowVoice/License.lua
+/WowVoice/Resume.lua
